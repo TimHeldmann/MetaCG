@@ -21,7 +21,7 @@ RUN wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | tee /etc/apt/trusted.
     add-apt-repository -y 'deb http://apt.llvm.org/bookworm/  llvm-toolchain-bookworm-23 main' && \
     add-apt-repository -y 'deb http://apt.llvm.org/bookworm/  llvm-toolchain-bookworm-23 main' && \
     apt-get update && \
-    apt-get install -y libllvm22 llvm-23 llvm-23-dev llvm-23-runtime llvm-23-tools \
+    apt-get install -y libllvm23 llvm-23 llvm-23-dev llvm-23-runtime llvm-23-tools \
         clang-23 clang-tools-23 libclang-common-23-dev libclang-23-dev libclang1-23 \
     lld-23 libmlir-23-dev mlir-23-tools flang-23
 RUN bash -c "ln -s $(which clang-23) /usr/bin/clang" && \
