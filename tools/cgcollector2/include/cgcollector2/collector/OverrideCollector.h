@@ -47,7 +47,13 @@ struct OverrideCollector : public cgcollector2::Plugin {
       for (auto om : MD->overridden_methods()) {
         for (auto& nodeName : getMangledName(om)) {
           const auto& nodesWithMatchingName = cg->getAllNodesWithName(nodeName);
-          assert(nodesWithMatchingName.size() == 1 && "We currently only validated this for collision free names");
+          if (nodesWithMatchingName.empty()) {
+            metacg::MCGLogger::logWarn("Node {} tried to overwrite node {}, but the overridden node did not exist in the callgraph",node->getFunctionName(),nodeName);
+            continue;
+          }
+          if (nodesWithMatchingName.size()>1) {
+            metacg::MCGLogger::logWarn("Node {}'s override is ambiguous. This edgecase is not handled correctly.",node->getFunctionName());
+          }
           const auto omNode = cg->getNode(nodesWithMatchingName[0]);
           if (omNode == nullptr) {
             metacg::MCGLogger::logWarn("Node {} tries to override unknown node {} ", nodeName, om->getNameAsString());
