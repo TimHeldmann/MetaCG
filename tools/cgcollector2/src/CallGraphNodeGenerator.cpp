@@ -18,6 +18,8 @@
 #include <clang/AST/Mangle.h>
 #include <clang/Basic/IdentifierTable.h>
 #include <clang/Basic/LLVM.h>
+#include <clang/Basic/Module.h>
+#include <clang/Basic/SourceManager.h>
 #include <clang/Sema/Template.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/Compiler.h>
@@ -88,11 +90,43 @@ static bool isUnusedImplicitInstantiation(const clang::FunctionDecl* FD) {
   return true;
 }
 
+/// A translation unit that imports a C++20 module sees all declarations of the imported module units, including the
+/// ones that are not exported, those of their global module fragment and the bodies of their functions.
+/// Such a function belongs to the graph of the module unit it is written in; that unit is a translation unit of its
+/// own and creates the node with the calls in its body. The importing translation unit only refers to it.
+/// Template instantiations the importing translation unit performs itself are not covered by any module unit, so
+/// they belong to the importing translation unit, even if clang reuses a declaration it loaded from the module.
+/// Declarations from precompiled headers, header units and Clang (module map) modules are not affected: their headers
+/// have no translation unit of their own, so they are treated like textually included headers.
+static bool isOwnedByImportedModuleUnit(const clang::FunctionDecl* FD) {
+  if (!FD->isFromASTFile()) {
+    return false;
+  }
+  const clang::Module* owner = FD->getOwningModule();
+  if (!owner) {
+    return false;
+  }
+  // All other kinds of modules are (fragments of) C++20 module units. Their names changed between LLVM versions, these
+  // two did not
+  if (owner->isModuleMapModule() || owner->isHeaderUnit()) {
+    return false;
+  }
+  if (clang::isTemplateInstantiation(FD->getTemplateSpecializationKind())) {
+    // Locations deserialized from a module file are loaded locations, the ones of this translation unit are not
+    const clang::SourceLocation pointOfInstantiation = FD->getPointOfInstantiation();
+    if (pointOfInstantiation.isValid() &&
+        !FD->getASTContext().getSourceManager().isLoadedSourceLocation(pointOfInstantiation)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool CallGraphNodeGenerator::TraverseFunctionDecl(clang::FunctionDecl* D) {
   metacg::MCGLogger::logTrace("{} {}", __FUNCTION__, (void*)D);
   // If function is ignored or gets no node, we don't need to traverse its content.
   // Traversing it would attribute calls found in it (e.g. in its noexcept-spec) to a node that does not exist
-  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D)) {
+  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D) || isOwnedByImportedModuleUnit(D)) {
     return true;
   }
   auto oldFd = topLevelFD;
@@ -106,7 +140,7 @@ bool CallGraphNodeGenerator::TraverseCXXMethodDecl(clang::CXXMethodDecl* MD) {
   metacg::MCGLogger::logTrace("{} {}", __FUNCTION__, (void*)MD);
   // If function is ignored or gets no node, we don't need to traverse its content.
   // Traversing it would attribute calls found in it (e.g. in its noexcept-spec) to a node that does not exist
-  if (!shouldIncludeFunction(MD) || isUnusedImplicitInstantiation(MD)) {
+  if (!shouldIncludeFunction(MD) || isUnusedImplicitInstantiation(MD) || isOwnedByImportedModuleUnit(MD)) {
     return true;
   }
   auto oldFd = topLevelFD;
@@ -120,7 +154,7 @@ bool CallGraphNodeGenerator::TraverseCXXConstructorDecl(clang::CXXConstructorDec
   metacg::MCGLogger::logTrace("{} {}", __FUNCTION__, (void*)D);
   // If function is ignored or gets no node, we don't need to traverse its content.
   // Traversing it would attribute calls found in it (e.g. in its noexcept-spec) to a node that does not exist
-  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D)) {
+  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D) || isOwnedByImportedModuleUnit(D)) {
     return true;
   }
   auto oldFd = topLevelFD;
@@ -134,7 +168,7 @@ bool CallGraphNodeGenerator::TraverseCXXDestructorDecl(clang::CXXDestructorDecl*
   metacg::MCGLogger::logTrace("{} {}", __FUNCTION__, (void*)D);
   // If function is ignored or gets no node, we don't need to traverse its content.
   // Traversing it would attribute calls found in it (e.g. in its noexcept-spec) to a node that does not exist
-  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D)) {
+  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D) || isOwnedByImportedModuleUnit(D)) {
     return true;
   }
   auto oldFd = topLevelFD;
@@ -368,6 +402,12 @@ bool CallGraphNodeGenerator::VisitFunctionDecl(clang::FunctionDecl* FD) {
 
   if (isUnusedImplicitInstantiation(FD)) {
     metacg::MCGLogger::logTrace("Skipping unused implicit instantiation {}", FD->getNameAsString());
+    return true;
+  }
+
+  if (isOwnedByImportedModuleUnit(FD)) {
+    // A node is only added if this translation unit calls the function, see addEdge
+    metacg::MCGLogger::logTrace("Skipping {}, it belongs to an imported module unit", FD->getNameAsString());
     return true;
   }
 
@@ -677,12 +717,17 @@ void CallGraphNodeGenerator::addNode(const clang::FunctionDecl* const D) {
     origin = fileNameStr;
   }
 
+  // The body of a function from an imported module unit is not traversed here, its calls are in the graph of the module
+  // unit. Clang may also attach that body to a declaration of this translation unit, if both include the same header.
+  const clang::FunctionDecl* definition = nullptr;
+  const bool hasBody = D->hasBody(definition) && !isOwnedByImportedModuleUnit(definition);
+
   for (auto& name : getMangledNames(D)) {
     // Add the function to the callgraph
     metacg::CgNode& node = callgraph->getOrInsertNode(name);
     node.setOrigin(origin);
     // This is so we overwrite if we ever find the body of a function after a predeclare
-    node.setHasBody(D->hasBody());
+    node.setHasBody(hasBody);
     // Same for the origin: prefer the location of the definition over a predeclaration
     if (!node.getOrigin() || D->isThisDeclarationADefinition()) {
       node.setOrigin(origin);

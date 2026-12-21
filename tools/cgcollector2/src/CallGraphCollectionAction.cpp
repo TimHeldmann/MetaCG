@@ -20,7 +20,21 @@
 
 #include "clang/AST/ASTDumper.h"
 
+#include <llvm/Support/Path.h>
+
+#include <array>
 #include <fstream>
+
+/**
+ * @return whether the file extension is one conventionally used for C++20 module interface units: the ones clang
+ * recognizes (.cppm, .ccm, .cxxm, .c++m), MSVC's .ixx and the also common .mpp and .mxx
+ */
+static bool isModuleInterfaceExtension(llvm::StringRef extension) {
+  constexpr std::array<llvm::StringLiteral, 7> moduleInterfaceExtensions = {".cppm", ".ccm", ".cxxm", ".c++m",
+                                                                            ".ixx",  ".mpp", ".mxx"};
+  return llvm::any_of(moduleInterfaceExtensions,
+                      [extension](llvm::StringRef candidate) { return extension.equals_insensitive(candidate); });
+}
 
 void CallGraphCollectorConsumer::HandleTranslationUnit(clang::ASTContext& Context) {
   std::string dumpString;
@@ -85,7 +99,12 @@ void CallGraphCollectorConsumer::HandleTranslationUnit(clang::ASTContext& Contex
   if (cgout.empty()) {
     auto& sm = Context.getSourceManager();
     filename = sm.getFileEntryRefForID(sm.getMainFileID())->getName().str();
-    filename = filename.substr(0, filename.find_last_of('.')) + ".mcg";
+    // A module interface unit usually has the same stem as its implementation unit (foo.cppm and foo.cpp), keep its
+    // extension so the graph of one does not overwrite the other
+    if (!isModuleInterfaceExtension(llvm::sys::path::extension(filename))) {
+      filename = filename.substr(0, filename.find_last_of('.'));
+    }
+    filename += ".mcg";
   } else {
     filename = cgout;
   }
