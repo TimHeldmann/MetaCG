@@ -38,8 +38,9 @@ test_command=(python3 ../../../../utils/TargetCollector.py \
      --ci-concurrent-suffix=$CI_CONCURRENT_ID
    )
 
-echo "${test_command[@]}"
-"${test_command[@]}"
+# keep the intermediate files, as they are compared below
+echo "${test_command[@]}" --no-cleanup
+"${test_command[@]}" --no-cleanup
 
 echo "--- Now running diffs ---"
 

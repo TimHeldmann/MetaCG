@@ -10,6 +10,7 @@
 #include "cgcollector2/metadata/exported/FunctionSignatureMetadata.h"
 #include "cgcollector2/metadata/internal/ASTNodeMetadata.h"
 #include "metacg/LoggerUtil.h"
+#include "metacg/metadata/CallTypeMD.h"
 #include "metacg/metadata/OverrideMD.h"
 
 #include <clang/AST/Decl.h>
@@ -18,6 +19,8 @@
 #include <clang/AST/Mangle.h>
 #include <clang/Basic/IdentifierTable.h>
 #include <clang/Basic/LLVM.h>
+#include <clang/Basic/Module.h>
+#include <clang/Basic/SourceManager.h>
 #include <clang/Sema/Template.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/Compiler.h>
@@ -88,11 +91,43 @@ static bool isUnusedImplicitInstantiation(const clang::FunctionDecl* FD) {
   return true;
 }
 
+/// A translation unit that imports a C++20 module sees all declarations of the imported module units, including the
+/// ones that are not exported, those of their global module fragment and the bodies of their functions.
+/// Such a function belongs to the graph of the module unit it is written in; that unit is a translation unit of its
+/// own and creates the node with the calls in its body. The importing translation unit only refers to it.
+/// Template instantiations the importing translation unit performs itself are not covered by any module unit, so
+/// they belong to the importing translation unit, even if clang reuses a declaration it loaded from the module.
+/// Declarations from precompiled headers, header units and Clang (module map) modules are not affected: their headers
+/// have no translation unit of their own, so they are treated like textually included headers.
+static bool isOwnedByImportedModuleUnit(const clang::FunctionDecl* FD) {
+  if (!FD->isFromASTFile()) {
+    return false;
+  }
+  const clang::Module* owner = FD->getOwningModule();
+  if (!owner) {
+    return false;
+  }
+  // All other kinds of modules are (fragments of) C++20 module units. Their names changed between LLVM versions, these
+  // two did not
+  if (owner->isModuleMapModule() || owner->isHeaderUnit()) {
+    return false;
+  }
+  if (clang::isTemplateInstantiation(FD->getTemplateSpecializationKind())) {
+    // Locations deserialized from a module file are loaded locations, the ones of this translation unit are not
+    const clang::SourceLocation pointOfInstantiation = FD->getPointOfInstantiation();
+    if (pointOfInstantiation.isValid() &&
+        !FD->getASTContext().getSourceManager().isLoadedSourceLocation(pointOfInstantiation)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool CallGraphNodeGenerator::TraverseFunctionDecl(clang::FunctionDecl* D) {
   metacg::MCGLogger::logTrace("{} {}", __FUNCTION__, (void*)D);
   // If function is ignored or gets no node, we don't need to traverse its content.
   // Traversing it would attribute calls found in it (e.g. in its noexcept-spec) to a node that does not exist
-  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D)) {
+  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D) || isOwnedByImportedModuleUnit(D)) {
     return true;
   }
   auto oldFd = topLevelFD;
@@ -106,7 +141,7 @@ bool CallGraphNodeGenerator::TraverseCXXMethodDecl(clang::CXXMethodDecl* MD) {
   metacg::MCGLogger::logTrace("{} {}", __FUNCTION__, (void*)MD);
   // If function is ignored or gets no node, we don't need to traverse its content.
   // Traversing it would attribute calls found in it (e.g. in its noexcept-spec) to a node that does not exist
-  if (!shouldIncludeFunction(MD) || isUnusedImplicitInstantiation(MD)) {
+  if (!shouldIncludeFunction(MD) || isUnusedImplicitInstantiation(MD) || isOwnedByImportedModuleUnit(MD)) {
     return true;
   }
   auto oldFd = topLevelFD;
@@ -120,7 +155,7 @@ bool CallGraphNodeGenerator::TraverseCXXConstructorDecl(clang::CXXConstructorDec
   metacg::MCGLogger::logTrace("{} {}", __FUNCTION__, (void*)D);
   // If function is ignored or gets no node, we don't need to traverse its content.
   // Traversing it would attribute calls found in it (e.g. in its noexcept-spec) to a node that does not exist
-  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D)) {
+  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D) || isOwnedByImportedModuleUnit(D)) {
     return true;
   }
   auto oldFd = topLevelFD;
@@ -134,7 +169,7 @@ bool CallGraphNodeGenerator::TraverseCXXDestructorDecl(clang::CXXDestructorDecl*
   metacg::MCGLogger::logTrace("{} {}", __FUNCTION__, (void*)D);
   // If function is ignored or gets no node, we don't need to traverse its content.
   // Traversing it would attribute calls found in it (e.g. in its noexcept-spec) to a node that does not exist
-  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D)) {
+  if (!shouldIncludeFunction(D) || isUnusedImplicitInstantiation(D) || isOwnedByImportedModuleUnit(D)) {
     return true;
   }
   auto oldFd = topLevelFD;
@@ -371,6 +406,12 @@ bool CallGraphNodeGenerator::VisitFunctionDecl(clang::FunctionDecl* FD) {
     return true;
   }
 
+  if (isOwnedByImportedModuleUnit(FD)) {
+    // A node is only added if this translation unit calls the function, see addEdge
+    metacg::MCGLogger::logTrace("Skipping {}, it belongs to an imported module unit", FD->getNameAsString());
+    return true;
+  }
+
   if (!isa<NamedDecl>(FD)) {
     assert(false && "The current function decl is not named, this should not happen");
     return true;
@@ -379,6 +420,45 @@ bool CallGraphNodeGenerator::VisitFunctionDecl(clang::FunctionDecl* FD) {
   addNode(FD);
 
   return true;
+}
+
+/// Checks whether calling the method on the given object selects the function to call at runtime.
+/// This is not the case if the dynamic type of the object is known, e.g. for local variables or final classes.
+/// @param object the object the method is called on, or a pointer to it
+static bool isDispatchedVirtually(const clang::CXXMethodDecl* method, const clang::Expr* object,
+                                  const clang::ASTContext& astCtx) {
+  if (!method->isVirtual()) {
+    return false;
+  }
+  const auto* devirtualized = method->getDevirtualizedMethod(object, astCtx.getLangOpts().AppleKext);
+  // If the known target is an overrider, the edge to the statically named method does still not represent a direct call
+  return !devirtualized || devirtualized->getCanonicalDecl() != method->getCanonicalDecl();
+}
+
+/// Determines the call type of a call expression with a direct callee. For calls of virtual functions, the direct
+/// callee is only the statically named method.
+static metacg::CallType getCallType(const clang::CallExpr* E) {
+  const auto* method = dyn_cast<clang::CXXMethodDecl>(E->getDirectCallee());
+  if (!method || !method->isVirtual()) {
+    return metacg::CallType::DIRECT;
+  }
+
+  const clang::Expr* object = nullptr;
+  if (const auto* memberExpr = dyn_cast<clang::MemberExpr>(E->getCallee()->IgnoreParens())) {
+    if (memberExpr->hasQualifier()) {
+      // A qualified call, e.g. obj->Base::foo(), calls exactly the named method
+      return metacg::CallType::DIRECT;
+    }
+    object = memberExpr->getBase();
+  } else if (isa<clang::CXXOperatorCallExpr>(E)) {
+    // For overloaded operators, the object is passed as the first argument
+    object = E->getArg(0);
+  } else {
+    // A call through a pointer to member function, e.g. (obj.*&A::foo)(), dispatches dynamically
+    return metacg::CallType::VIRTUAL;
+  }
+  return isDispatchedVirtually(method, object, method->getASTContext()) ? metacg::CallType::VIRTUAL
+                                                                        : metacg::CallType::DIRECT;
 }
 
 bool CallGraphNodeGenerator::VisitCallExpr(clang::CallExpr* E) {
@@ -402,7 +482,7 @@ bool CallGraphNodeGenerator::VisitCallExpr(clang::CallExpr* E) {
     if (!shouldIncludeFunction(directCallee)) {
       return true;
     }
-    addEdge(E->getDirectCallee());
+    addEdge(E->getDirectCallee(), getCallType(E));
   } else if (E->getCalleeDecl() != nullptr) {
     metacg::MCGLogger::logTrace(
         "There is no direct callee, but we can get some declaration this is going to be doable");
@@ -538,7 +618,10 @@ bool CallGraphNodeGenerator::VisitCXXDeleteExpr(clang::CXXDeleteExpr* DE) {
     return true;
   }
 
-  addEdge(DECxxDecl->getDestructor());
+  // Deleting an array never dispatches dynamically, as its static and dynamic type have to be the same
+  const bool isVirtualCall = !DE->isArrayForm() && isDispatchedVirtually(DECxxDecl->getDestructor(), DE->getArgument(),
+                                                                         topLevelFD->getASTContext());
+  addEdge(DECxxDecl->getDestructor(), isVirtualCall ? metacg::CallType::VIRTUAL : metacg::CallType::DIRECT);
   return true;
 }
 
@@ -677,12 +760,17 @@ void CallGraphNodeGenerator::addNode(const clang::FunctionDecl* const D) {
     origin = fileNameStr;
   }
 
+  // The body of a function from an imported module unit is not traversed here, its calls are in the graph of the module
+  // unit. Clang may also attach that body to a declaration of this translation unit, if both include the same header.
+  const clang::FunctionDecl* definition = nullptr;
+  const bool hasBody = D->hasBody(definition) && !isOwnedByImportedModuleUnit(definition);
+
   for (auto& name : getMangledNames(D)) {
     // Add the function to the callgraph
     metacg::CgNode& node = callgraph->getOrInsertNode(name);
     node.setOrigin(origin);
     // This is so we overwrite if we ever find the body of a function after a predeclare
-    node.setHasBody(D->hasBody());
+    node.setHasBody(hasBody);
     // Same for the origin: prefer the location of the definition over a predeclaration
     if (!node.getOrigin() || D->isThisDeclarationADefinition()) {
       node.setOrigin(origin);
@@ -700,7 +788,7 @@ void CallGraphNodeGenerator::addNode(const clang::FunctionDecl* const D) {
   }
 }
 
-void CallGraphNodeGenerator::addEdge(clang::Decl* Child) {
+void CallGraphNodeGenerator::addEdge(clang::Decl* Child, metacg::CallType callType) {
   assert(isa<clang::NamedDecl>(Child));
   assert(topLevelFD != nullptr);
   assert(Child != nullptr);
@@ -724,9 +812,14 @@ void CallGraphNodeGenerator::addEdge(clang::Decl* Child) {
       // Fixme: This is probably not a good idea but works for now
       if (callgraph->existsAnyEdge(parentName, childName)) {
         // This is to silence warnings about existing edges
-        continue;
+        if (callType != metacg::CallType::VIRTUAL) {
+          continue;
+        }
+      } else {
+        callgraph->addEdge(parentName, childName);
       }
-      callgraph->addEdge(parentName, childName);
+      callgraph->addEdgeMetaData(*callgraph->getFirstNode(parentName), *callgraph->getFirstNode(childName),
+                                 std::make_unique<metacg::CallTypeMD>(callType));
     }
   }
 }
@@ -737,7 +830,7 @@ void CallGraphNodeGenerator::addFunctionPointerAsEntity(clang::Decl* D) {
   assert(!callgraph->hasNode(FP->getDeclName().getAsString()) && "non direct calls should not have a node allready");
   assert(getMangledNames(FP).size() == 1 && "Mangled names for non direct calls should be unique");
   callgraph->insert(getMangledNames(FP).at(0));
-  addEdge(D);
+  addEdge(D, metacg::CallType::INDIRECT);
   assert(!clang::isa<clang::FunctionDecl>(D) &&
          "If this callee decl is a function we would have a direct callee available");
 }
