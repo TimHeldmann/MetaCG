@@ -14,12 +14,20 @@ import sys
 import subprocess
 import os
 import json
-from typing import Any, TypeAlias
+from typing import Any, NoReturn, TypeAlias
 Json: TypeAlias = dict[str, Any]
 from functools import partial
 from multiprocessing import Pool
 
 
+
+
+# prints an error message and terminates the script with a failure exit code
+def fail(message: str) -> NoReturn:
+    # keep the order of both streams when they are redirected into the same file
+    sys.stdout.flush()
+    print(f"Error: {message}", file=sys.stderr)
+    sys.exit(1)
 
 
 # A wrapper function to allow thread pooling
@@ -57,11 +65,23 @@ def specifiesSourceDirectory(cmakeArguments: list[str]) -> bool:
             skipNext = True
     return False
 
+# returns the most up-to-date index file of the cmake file api, terminates if there is none
+def findReplyIndex(buildDirectory: str) -> pathlib.Path:
+    replyDirectory: pathlib.Path = pathlib.Path(buildDirectory + "/.cmake/api/v1/reply")
+    indexPath: pathlib.Path | None = max(replyDirectory.glob("index-*.json"), default=None)
+    if indexPath is None:
+        fail(f"No cmake file api reply found in \"{replyDirectory}\". Check that --build-directory is correct, "
+             "and generate the reply with --generate=api or --generate=both (requires cmake >= 3.14)")
+    return indexPath
+
 def generateAPI(buildDirectory: str, cmakeArgs:str, outStream: int | None, errStream: int | None) -> None:
     # cmake's API communicates over files and directories,
     # create the request
-    os.makedirs(buildDirectory + "/.cmake/api/v1/query/", exist_ok=True)
-    open(buildDirectory + "/.cmake/api/v1/query/codemodel-v2", "a").close()
+    try:
+        os.makedirs(buildDirectory + "/.cmake/api/v1/query/", exist_ok=True)
+        open(buildDirectory + "/.cmake/api/v1/query/codemodel-v2", "a").close()
+    except OSError as e:
+        fail(f"Could not create the cmake file api query: {e}")
     # run cmake to generate the answers
     # we might need to pass additional parameters to cmake to match the original compile
     # if no source directory is given, we re-run cmake on the already configured build directory
@@ -70,11 +90,22 @@ def generateAPI(buildDirectory: str, cmakeArgs:str, outStream: int | None, errSt
     if not specifiesSourceDirectory(userCmakeArguments):
         cmake_command.append(".")
     print("cd " + buildDirectory + " && " + shlex.join(cmake_command))
-    subprocess.run(cmake_command, cwd=buildDirectory,stdout=outStream,stderr=errStream)
+    try:
+        result = subprocess.run(cmake_command, cwd=buildDirectory,stdout=outStream,stderr=errStream)
+    except OSError as e:
+        fail(f"Could not run cmake: {e}")
+    if result.returncode != 0:
+        fail(f"Could not generate the cmake file api, cmake failed with {result.returncode}. "
+             "Use --verbose to see the cmake errors, and --cmake-args to pass required arguments")
+    # cmake may succeed without answering our query, e.g. if it is too old or configured another build directory
+    findReplyIndex(buildDirectory)
 
 def loadTargetDescription(cmakeJsonTarget: Json, buildDirectory:str) -> Json:
-    with open(buildDirectory + "/.cmake/api/v1/reply/" + cmakeJsonTarget["jsonFile"], 'r') as targetDescription:
-        return json.load(targetDescription)
+    try:
+        with open(buildDirectory + "/.cmake/api/v1/reply/" + cmakeJsonTarget["jsonFile"], 'r') as targetDescription:
+            return json.load(targetDescription)
+    except (OSError, ValueError) as e:
+        fail(f"Could not read the cmake file api description of target \"{cmakeJsonTarget['name']}\": {e}")
 
 def getSources(cmakeJsonTarget: Json, sourceRoot:str, buildDirectory:str) -> tuple[list[str], list[str]]:
     jsonTargetDescription: Json = loadTargetDescription(cmakeJsonTarget,buildDirectory)
@@ -101,24 +132,47 @@ def getDependencyTargets(cmakeJsonTarget: Json, allCmakeTargets: list[Json], bui
 
 
 def getAllTargets(buildDirectory:str) -> tuple[list[Json],str]:
+    index_path: pathlib.Path = findReplyIndex(buildDirectory)
 
-    # Find the most up-to-date reply
-    reply_dir: pathlib.Path = pathlib.Path(buildDirectory + "/.cmake/api/v1/reply")
-    index_path: pathlib.Path = max(reply_dir.glob("index-*.json"))
+    try:
+        with index_path.open() as f:
+            index = json.load(f)
 
-    with index_path.open() as f:
-        index = json.load(f)
+        # Find the codemodel-v2 file
+        codemodel_ref = index["reply"]["codemodel-v2"]
+        codemodel_path = index_path.parent / codemodel_ref["jsonFile"]
 
-    # Find the codemodel-v2 file
-    codemodel_ref = index["reply"]["codemodel-v2"]
-    codemodel_path = index_path.parent / codemodel_ref["jsonFile"]
+        with codemodel_path.open() as f:
+            codemodel = json.load(f)
 
-    with codemodel_path.open() as f:
-        codemodel = json.load(f)
-
-    allCmakeTargets: list[Json] = codemodel["configurations"][0]["targets"]
-    sourceRoot: str = codemodel["paths"]["source"]
+        allCmakeTargets: list[Json] = codemodel["configurations"][0]["targets"]
+        sourceRoot: str = codemodel["paths"]["source"]
+    except (OSError, ValueError, LookupError) as e:
+        fail(f"Could not use the cmake file api reply \"{index_path}\": {type(e).__name__}: {e}")
     return allCmakeTargets, sourceRoot
+
+
+# identifies the current state of a file, to detect whether it was written to; None if it does not exist
+def fileState(path: str) -> tuple[int, int] | None:
+    try:
+        status = os.stat(path)
+    except OSError:
+        return None
+    return status.st_mtime_ns, status.st_size
+
+
+# deletes the per-source mcgs, but never the merged graph itself
+def deleteIntermediates(mcgs: list[str], output: str) -> None:
+    deleted: int = 0
+    for mcg in mcgs:
+        if os.path.realpath(mcg) == os.path.realpath(output):
+            continue
+        try:
+            os.remove(mcg)
+            deleted += 1
+        except OSError as e:
+            print(f"Could not delete intermediate file: {e}", file=sys.stderr)
+    print(f"Deleted {deleted} intermediate mcg files")
 
 
 def parseArgs():
@@ -158,6 +212,9 @@ def parseArgs():
                         required=False)
     parser.add_argument('-r', '--recursive', help='Also collect dependency targets', required=False,
                         action="store_true")
+    parser.add_argument('--no-cleanup', required=False, action="store_true",
+                        help='Keep the intermediate per-source mcg files, which are otherwise deleted '
+                             'if all sources were collected and merged successfully')
     parser.add_argument('--ci-concurrent-suffix', metavar="<str>", type=str,
                         help='Suffix appended to output filename in concurrent CI runs', required=False, default="")
     parser.add_argument('-l', '--list-targets', help='List all available targets to extract', required=False ,action="store_true")
@@ -280,7 +337,24 @@ def main():
         environment["OMP_NUM_THREADS"]=str(parserObject.jobs)
         # options go before the positional output and input files
         mergeArguments: list[str] = shlex.split(parserObject.merge_args)
-        subprocess.run([parserObject.cgmerge] + mergeArguments + [parserObject.output] + createdMGCs,stdout=outStream,stderr=errStream, env=environment)
+        previousOutput: tuple[int, int] | None = fileState(parserObject.output)
+        try:
+            result = subprocess.run([parserObject.cgmerge] + mergeArguments + [parserObject.output] + createdMGCs,stdout=outStream,stderr=errStream, env=environment)
+        except OSError as e:
+            fail(f"Could not run cgmerge, keeping intermediate mcg files: {e}")
+        if result.returncode != 0:
+            fail(f"Merging failed with {result.returncode}, keeping intermediate mcg files. "
+                 "Use --verbose to see the cgmerge errors")
+        # the merge tools do not report if the output could not be written, so check that it was
+        newOutput: tuple[int, int] | None = fileState(parserObject.output)
+        if newOutput is None or newOutput == previousOutput or newOutput[1] == 0:
+            fail(f"cgmerge did not write {parserObject.output}, keeping intermediate mcg files")
+
+        if not parserObject.no_cleanup:
+            if all(status == "ok" for _, status in returns):
+                deleteIntermediates(createdMGCs, parserObject.output)
+            else:
+                print("Not all cgs were collected successfully, keeping intermediate mcg files")
 
 
 if __name__ == '__main__':
